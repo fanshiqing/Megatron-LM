@@ -60,6 +60,11 @@ from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     uses_gtp_symm_pool,
 )
 from megatron.core.tensor_parallel.gtp_wgrad_accumulation import WgradAccumulationWindow
+from megatron.core.tensor_parallel.gtp_whole_matrix import (
+    gather_whole_matrices,
+    is_whole_matrix,
+    reduce_whole_matrices,
+)
 from megatron.core.utils import (
     ensure_params_ready,
     is_te_min_version,
@@ -1362,6 +1367,8 @@ def _init_gtp_runtime_attrs(obj):
     obj._wgrad_rs_handle = None
     obj.rs_event = torch.cuda.Event(external=True)
     obj._rs_ticket = None
+    # Set when an in-stream RS recorded its completion at issue time (see _reduce_scatter).
+    obj._rs_completion_recorded = False
     obj._rs_a2a_bufs = None  # all-to-all scratch held by an in-flight fp32-accum RS
     # Symmetric wgrad slot
     obj._wgrad_symm_slot = None
@@ -1660,6 +1667,8 @@ class GTPShardedParam(torch.nn.Parameter):
     @property
     def _unsharded_shape_padded(self):
         """Full unsharded shape *including* the pad rows on the last rank."""
+        if is_whole_matrix(self):
+            return self.gtp_matrix_shape
         out_shape = list(self.size())
         out_shape[0] = out_shape[0] * self.group.size()
         return tuple(out_shape)
@@ -1985,7 +1994,12 @@ class GTPShardedParam(torch.nn.Parameter):
         with ag_ctx:
             # Keep prefetch scheduling, buffer ownership and stream placement asynchronous.
             # On qualified backends, the sync collective API enqueues on this GTP stream.
-            if len(gather_weights) > 1:
+            if is_whole_matrix(self):
+                # Completes in this stream's order; the event below marks readiness.
+                nvtx_range_push(f"{nvtx_label}.whole_matrix_ag")
+                results, handle = gather_whole_matrices(weights, out_buffers, fwd=fwd), None
+                nvtx_range_pop(f"{nvtx_label}.whole_matrix_ag")
+            elif len(gather_weights) > 1:
                 nvtx_range_push(f"{nvtx_label}.batched_gtp_ag")
                 results, handle = grouped_gather_along_first_dim(
                     gather_weights,
@@ -2434,8 +2448,10 @@ class GTPShardedParam(torch.nn.Parameter):
         copy-into-registered-memory path. Deliberately symm-only so behavior off the
         --gtp*-remat-nccl-ub flags is unchanged; ring slots keep the copy fallback in
         _prepare_wgrad_reduce_scatter_inputs."""
-        return self.main_grad.dtype == wgrad_dtype and uses_gtp_symm_pool(
-            self.group, collective="rs"
+        return (
+            self.main_grad.dtype == wgrad_dtype
+            and not is_whole_matrix(self)
+            and uses_gtp_symm_pool(self.group, collective="rs")
         )
 
     def get_wgrad_tensor(self, *, persistent: bool = False):
@@ -2465,7 +2481,7 @@ class GTPShardedParam(torch.nn.Parameter):
             return ring_slot.tensor[: self._unsharded_shape[0]]
 
         # TODO: Merge the ring wgrad slot and symmetric wgrad slot into a single slot.
-        if uses_gtp_symm_pool(self.group, collective="rs"):
+        if not is_whole_matrix(self) and uses_gtp_symm_pool(self.group, collective="rs"):
             # Lifecycle invariant: get_wgrad_tensor -> GEMM -> _prepare consumes the slot -> RS.
             if self._wgrad_symm_slot is not None:
                 raise RuntimeError(
@@ -2563,9 +2579,11 @@ class GTPShardedParam(torch.nn.Parameter):
             if self._wgrad_rs_handle is not None:
                 waited = True
                 self._wgrad_rs_handle.wait()
-                self._record_wgrad_ring_slots_ready()
+                if not self._rs_completion_recorded:
+                    self._record_wgrad_ring_slots_ready()
+                    self.rs_event.record()
+                self._rs_completion_recorded = False
                 self._wgrad_rs_handle = None
-                self.rs_event.record()
                 if finalize_grad:
                     cache = get_global_GTP_cache()
                     for w in self._weights:
@@ -2734,6 +2752,21 @@ class GTPShardedParam(torch.nn.Parameter):
             rs_ctx = nullcontext()
 
         with rs_ctx:
+            if is_whole_matrix(self):
+                # Completes in this stream's order, so finalization needs no Work handle.
+                nvtx_range_push(f"{nvtx_label}.whole_matrix_rs")
+                outputs = reduce_whole_matrices(
+                    self._weights, wgrads, out_buffers, fp32_accumulation=fp32_accumulation
+                )
+                nvtx_range_pop(f"{nvtx_label}.whole_matrix_rs")
+                if async_op:
+                    # Record completion at issue time, as the AG path does. Recording at wait
+                    # time would order this weight's events behind later weights' RS on the
+                    # same stream, and the deferred finalize would wait for those too.
+                    self._record_wgrad_ring_slots_ready()
+                    self.rs_event.record()
+                    self._rs_completion_recorded = True
+                return outputs, None, release_bufs
             # Deferred FP32 sums still need their asynchronous Work lifecycle. Ordinary RS
             # can dispatch directly while preserving the existing asynchronous finalization.
             dispatch_on_gtp_stream = (
@@ -2825,8 +2858,12 @@ class GTPShardedParam(torch.nn.Parameter):
             if slot is None:
 
                 # With symmetric memory registration, send the padded parent tensor of the
-                # logical view that get_wgrad_tensor handed the GEMM.
-                if uses_gtp_symm_pool(weight.group, collective="rs"):
+                # logical view that get_wgrad_tensor handed the GEMM. whole_matrix stacks all
+                # expert wgrads into its own registered RS send buffer, so per-expert wgrads
+                # stay in the plain wgrad pool.
+                if not is_whole_matrix(weight) and uses_gtp_symm_pool(
+                    weight.group, collective="rs"
+                ):
                     symm_slot = weight._wgrad_symm_slot
                     weight._wgrad_symm_slot = None
                     if symm_slot is None:

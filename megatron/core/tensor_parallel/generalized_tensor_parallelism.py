@@ -1032,12 +1032,26 @@ def attach_gtp_to_presharded_module(
     ``replica_group``: the caller's gtp_remat-excluded DP x CP group
     (see :func:`_gtp_attach_attrs`).
     """
-    # GTP shards per-expert weight0..weight{num_gemms-1}; a coalesced single weight has no sibling
-    # shards to attach, so reject it here (once, at setup) instead of silently attaching nothing.
-    if is_grouped:
-        assert not getattr(
-            module, "single_grouped_weight", False
-        ), f"GTP grouped module {type(module).__name__} requires single_grouped_weight=False."
+    if storage_placement is None:
+        config = getattr(module, "config", None)
+        storage_placement = (
+            config.gtp_storage_placement if is_grouped and config is not None else "row_shard"
+        )
+    placement = get_gtp_placement(storage_placement)
+    # GTP row_shard shards per-expert weight0..weight{num_gemms-1}; whole_matrix also supports
+    # a single packed GroupedTensor redistributed to [E/G, m, n] owned experts per rank.
+    if is_grouped and getattr(module, "single_grouped_weight", False):
+        from megatron.core.tensor_parallel.gtp_placements import WholeMatrixPlacement
+
+        assert isinstance(placement, WholeMatrixPlacement), (
+            f"GTP grouped module {type(module).__name__} with single_grouped_weight=True "
+            "requires gtp_storage_placement='whole_matrix'."
+        )
+        placement.initialize_single_grouped_module(
+            module, gtp_remat_group, pad_length, replica_group
+        )
+        _gtp_restore_replicated_bias(module, gtp_remat_group, pad_length, is_grouped=True)
+        return
     # Use the module's weight_names if it declares them; otherwise create them (grouped modules
     # expose per-expert weight0..weight{num_gemms-1}, non-grouped a single "weight").
     weight_names = getattr(module, "weight_names", None)
@@ -1045,12 +1059,6 @@ def attach_gtp_to_presharded_module(
         weight_names = (
             [f"weight{idx}" for idx in range(module.num_gemms)] if is_grouped else ["weight"]
         )
-    if storage_placement is None:
-        config = getattr(module, "config", None)
-        storage_placement = (
-            config.gtp_storage_placement if is_grouped and config is not None else "row_shard"
-        )
-    placement = get_gtp_placement(storage_placement)
     new_weights = []
     for idx, name in enumerate(weight_names):
         param = getattr(module, name, None)
@@ -1176,7 +1184,16 @@ def dequantize_gtp_native_fp8(param):
         return dequantize_fp8_tensor(param)
 
     sub_cls = type(param)
-    base_cls = sub_cls.__mro__[1]  # _gtp_native_fp8_subclass builds type("GTP_X", (base_cls,), ...)
+    if not sub_cls.__name__.startswith("GTP"):
+        return dequantize_fp8_tensor(param)
+    base_cls = next(
+        (
+            cls
+            for cls in sub_cls.__mro__[1:]
+            if not cls.__name__.startswith(("GTP", "_WholeMatrixSingleGrouped"))
+        ),
+        sub_cls,
+    )
     param.__class__ = base_cls
     try:
         return dequantize_fp8_tensor(param)
@@ -1201,7 +1218,16 @@ def gtp_native_fp8_load_context(module):
     for param in module.parameters(recurse=True):
         if is_gtp_param(param) and is_float8tensor(param):
             sub_cls = type(param)
-            base_cls = sub_cls.__mro__[1]
+            if not sub_cls.__name__.startswith("GTP"):
+                continue
+            base_cls = next(
+                (
+                    cls
+                    for cls in sub_cls.__mro__[1:]
+                    if not cls.__name__.startswith(("GTP", "_WholeMatrixSingleGrouped"))
+                ),
+                sub_cls,
+            )
             if base_cls is not sub_cls:
                 param.__class__ = base_cls
                 swapped.append((param, sub_cls))
@@ -2368,7 +2394,7 @@ class GTPShardedParam(torch.nn.Parameter):
             # Must run before the reserve below — it decides which buffer the ticket gets.
             # Grouped/routed weights take their fwd parity from _double_buffer_parity instead.
             prev_w = self.prev_w
-            if not _chain_is_grouped(self.chain_id) and not self.is_routed_expert:
+            if not _chain_is_grouped(self.chain_id):
                 self._ensure_no_shared_buffer_with(
                     predecessor=prev_w,
                     predecessor_dtype=(
@@ -2379,6 +2405,10 @@ class GTPShardedParam(torch.nn.Parameter):
                     dtype=dtypes[0],
                     parity_attr="_buf_parity",
                 )
+                parity = getattr(self, "_buf_parity", None)
+                if parity is not None:
+                    for w in self._weights[1:]:
+                        w._buf_parity = parity
 
             for w, dt in zip(self._weights, dtypes):
                 w._ag_ticket_fwd = cache.reserve(w, dt, fwd=True)
@@ -3067,7 +3097,36 @@ class GTPWeightCache:
         else:
             alloc_ctx = cuda_graph_pool_allocation(_chain_is_graphed(chain_id))
         with alloc_ctx:
-            if not isinstance(dtype, torch.dtype):
+            if not reduce_scatter and getattr(param, "gtp_single_grouped", False):
+                from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+
+                num_experts, rows, cols = out_shape
+                if not isinstance(dtype, torch.dtype):
+                    quantizer = getattr(param, "_gtp_gather_quantizer", None) or param.quantizer
+                    assert quantizer is not None
+                    quantizer = quantizer.copy()
+                    quantizer.set_usage(rowwise=fwd, columnwise=not fwd)
+                    buf = GroupedTensor.make_grouped_tensor_with_shapes(
+                        num_tensors=num_experts,
+                        shapes=[(rows, cols)] * num_experts,
+                        quantizer=quantizer,
+                        dtype=param.dtype,
+                        device=param.device,
+                    )
+                else:
+                    raw = torch.empty(
+                        out_shape,
+                        dtype=dtype,
+                        device=param.device,
+                        memory_format=torch.contiguous_format,
+                    )
+                    buf = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+                        num_tensors=num_experts,
+                        tensor_shape=(rows, cols),
+                        rowwise_data=raw.reshape(-1),
+                        dtype=dtype,
+                    )
+            elif not isinstance(dtype, torch.dtype):
                 # Use the gather quantizer copy: mutating the param's own quantizer usage
                 # would corrupt the optimizer's quantize_ update direction (frozen weights).
                 quantizer = getattr(param, "_gtp_gather_quantizer", None) or param._quantizer

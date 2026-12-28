@@ -17,6 +17,7 @@ from megatron.core.dist_checkpointing.mapping import (
     apply_factory_merges,
 )
 from megatron.core.dist_checkpointing.optimizer import make_sharded_optimizer_tensor
+from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelGroupedLinear,
@@ -39,7 +40,6 @@ from megatron.core.transformer.moe.experts import (
     _te_grouped_tensor_supports_sharded_weights,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.utils import replace_prefix_for_sharding
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: F401
     _requires_mxfp8,
@@ -81,11 +81,7 @@ def _make_config(
         attention_backend=AttnBackend.unfused,
     )
     if mxfp8:
-        kwargs.update(
-            fp8="e4m3",
-            fp8_recipe="mxfp8",
-            fp8_param=True,
-        )
+        kwargs.update(fp8="e4m3", fp8_recipe="mxfp8", fp8_param=True)
     return TransformerConfig(**kwargs)
 
 
@@ -102,10 +98,7 @@ def test_config_validation_single_grouped_whole_matrix():
 
     with pytest.raises(ValueError, match="use_transformer_engine_op_fuser=False"):
         _make_config(
-            egtp_size=2,
-            single_grouped_weight=True,
-            storage_placement="whole_matrix",
-            op_fuser=True,
+            egtp_size=2, single_grouped_weight=True, storage_placement="whole_matrix", op_fuser=True
         )
 
     with pytest.raises(ValueError, match="bias-free"):
@@ -205,9 +198,7 @@ def test_checkpoint_factory_gated_singleton_and_stacked_roundtrip(singleton_loca
             (
                 i,
                 ShardedTensor.from_rank_offsets(
-                    f"{i}.linear_fc1.weight",
-                    weight[i],
-                    replica_id=(0, 0, 0),
+                    f"{i}.linear_fc1.weight", weight[i], replica_id=(0, 0, 0)
                 ),
             )
             for i in range(2)
@@ -344,8 +335,7 @@ def _build_expert_mlp_and_optimizer(
             num_local_experts=config.num_moe_experts,
             config=config,
             submodules=MLPSubmodules(
-                linear_fc1=TEColumnParallelGroupedLinear,
-                linear_fc2=TERowParallelGroupedLinear,
+                linear_fc1=TEColumnParallelGroupedLinear, linear_fc2=TERowParallelGroupedLinear
             ),
             pg_collection=pg_collection,
         ).cuda()
@@ -359,10 +349,7 @@ def _build_expert_mlp_and_optimizer(
         fp8_param_gather=mxfp8,
     )
     ddp_mlp = DistributedDataParallel(
-        config=config,
-        ddp_config=ddp_config,
-        module=mlp,
-        pg_collection=pg_collection,
+        config=config, ddp_config=ddp_config, module=mlp, pg_collection=pg_collection
     )
     opt_config = OptimizerConfig(
         optimizer="adam",
@@ -378,22 +365,16 @@ def _build_expert_mlp_and_optimizer(
 
 
 @pytest.mark.parametrize("fp32_accum_rs", [False, True])
-@pytest.mark.parametrize(
-    "mxfp8",
-    [
-        False,
-        pytest.param(True, marks=pytest.mark.launch_on_gb200),
-    ],
-)
+@pytest.mark.parametrize("mxfp8", [False, pytest.param(True, marks=pytest.mark.launch_on_gb200)])
 def test_single_grouped_whole_matrix_adamw_train_step_parity(monkeypatch, mxfp8, fp32_accum_rs):
     if mxfp8:
         _requires_mxfp8()
     if not is_te_min_version("2.14.0"):
         pytest.skip("requires transformer-engine>=2.14.0")
     if is_te_min_version("2.21"):
-        assert _te_grouped_tensor_supports_sharded_weights(), (
-            "_te_grouped_tensor_supports_sharded_weights() returned False on TE >= 2.21"
-        )
+        assert (
+            _te_grouped_tensor_supports_sharded_weights()
+        ), "_te_grouped_tensor_supports_sharded_weights() returned False on TE >= 2.21"
     elif not _te_grouped_tensor_supports_sharded_weights():
         pytest.skip("requires TE with DistributedWeight support on the GroupedTensor path")
     world = torch.distributed.group.WORLD
@@ -476,9 +457,7 @@ def test_single_grouped_whole_matrix_adamw_train_step_parity(monkeypatch, mxfp8,
             "dp_cp_group": pg_collection.dp_cp,
             "distrib_optim_sharding_type": "fully_reshardable",
         }
-        sharded_sd = ddp_single.module.sharded_state_dict(
-            prefix="experts.", metadata=ckpt_metadata
-        )
+        sharded_sd = ddp_single.module.sharded_state_dict(prefix="experts.", metadata=ckpt_metadata)
         assert "experts.linear_fc1.weight" in sharded_sd
         factory = sharded_sd["experts.linear_fc1.weight"]
         built_sd = {"experts.linear_fc1.weight": factory}

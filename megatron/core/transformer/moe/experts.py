@@ -461,9 +461,8 @@ class TEGroupedMLP(MegatronModule):
         #   2. For discrete per-expert weights, GTP's fp8 gather materializes row-wise data only,
         #      but that path needs column-wise in forward for a trainable weight.
         blocked_by_te = not _te_grouped_tensor_supports_sharded_weights()
-        blocked_by_fp8_gather = (
-            not self.config.moe_single_grouped_weight
-            and getattr(fc1_weight0, "_gtp_native_fp8", False)
+        blocked_by_fp8_gather = not self.config.moe_single_grouped_weight and getattr(
+            fc1_weight0, "_gtp_native_fp8", False
         )
         if self.config.moe_single_grouped_weight and has_gtp_sharded_weights and blocked_by_te:
             raise RuntimeError(

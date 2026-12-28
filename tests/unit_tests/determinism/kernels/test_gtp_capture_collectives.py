@@ -478,10 +478,7 @@ def test_whole_matrix_single_grouped_collectives_replay_bit_exact(fp32_accumulat
                     gathered.columnwise_data, expected_all.columnwise_data, rtol=0, atol=0
                 )
                 torch.testing.assert_close(
-                    gathered.columnwise_scale_inv,
-                    expected_all.columnwise_scale_inv,
-                    rtol=0,
-                    atol=0,
+                    gathered.columnwise_scale_inv, expected_all.columnwise_scale_inv, rtol=0, atol=0
                 )
                 result['columnwise.data'] = gathered.columnwise_data.clone()
                 result['columnwise.scale'] = gathered.columnwise_scale_inv.clone()

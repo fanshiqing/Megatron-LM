@@ -356,10 +356,7 @@ def make_whole_matrix_single_grouped_checkpoint_factory(
         return f"{key}."
 
     def _build_sharded_state_dict(
-        key: str,
-        tensor: torch.Tensor,
-        replica_id: ReplicaId,
-        flattened_range: slice | None,
+        key: str, tensor: torch.Tensor, replica_id: ReplicaId, flattened_range: slice | None
     ):
         key_prefix = _derive_key_prefix(key)
         if tensor.ndim == 1:
@@ -393,10 +390,7 @@ def make_whole_matrix_single_grouped_checkpoint_factory(
                 sharded_key = f"{key_prefix}{base_sharded.key}"
                 if swiglu_factories is not None:
                     sharded[f"weight{gemm_idx}"] = swiglu_factories[gemm_idx].build_fn(
-                        sharded_key,
-                        expert_view.view(base_sharded.local_shape),
-                        replica_id,
-                        None,
+                        sharded_key, expert_view.view(base_sharded.local_shape), replica_id, None
                     )
                 elif flattened_range is not None:
                     sharded[f"weight{gemm_idx}"] = replace(
@@ -526,9 +520,7 @@ def apply_swiglu_to_whole_matrix_single_grouped_factory(
             dp_group=dp_group,
         )
     return make_whole_matrix_single_grouped_checkpoint_factory(
-        factory.data,
-        expert_shards,
-        swiglu_factories=swiglu_factories,
+        factory.data, expert_shards, swiglu_factories=swiglu_factories
     )
 
 

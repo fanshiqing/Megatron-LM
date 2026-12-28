@@ -691,12 +691,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_moe_kernels.py",
             K + "test_inference_kernels.py",
             K + "test_te_wrappers.py",
+            "tests/unit_tests/transformer/moe/test_paged_stash_scheduling.py",
         ),
         kind="te-wrapper",
         notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert. "
         "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial. "
         "test_te_wrappers covers the canonical cuDNN grouped MLP selection and precision-specific "
-        "determinism contract with discrete expert parameters.",
+        "determinism contract with discrete expert parameters. "
+        "Paged stash: byte-exact FP8 activation and scale restores during recording and "
+        "CUDA graph replay with speculative host offload.",
     ),
     KernelEntry(
         name="moe_fused_a2a",

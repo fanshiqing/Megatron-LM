@@ -335,7 +335,9 @@ def _single_grouped_subclass(base_cls: type) -> type:
     return sub
 
 
-def make_whole_matrix_single_grouped_checkpoint_factory(param, expert_shards):
+def make_whole_matrix_single_grouped_checkpoint_factory(
+    param, expert_shards, *, swiglu_factories=None
+):
     """Build a ShardedTensorFactory mapping owned single-GroupedTensor slices to per-expert keys."""
     import math
 
@@ -366,6 +368,11 @@ def make_whole_matrix_single_grouped_checkpoint_factory(param, expert_shards):
             per_expert_numel = math.prod(expert_shards[0][1].local_shape)
             total_numel = num_owned * per_expert_numel
             if flattened_range is not None:
+                if swiglu_factories is not None:
+                    raise NotImplementedError(
+                        "SwiGLU single-grouped checkpoint factory does not support "
+                        "flattened_range; use distrib_optim_sharding_type='fully_reshardable'."
+                    )
                 r_start = 0 if flattened_range.start is None else flattened_range.start
                 r_stop = total_numel if flattened_range.stop is None else flattened_range.stop
             else:
@@ -384,7 +391,14 @@ def make_whole_matrix_single_grouped_checkpoint_factory(param, expert_shards):
                     continue
                 expert_view = tensor[ov_start - r_start : ov_stop - r_start]
                 sharded_key = f"{key_prefix}{base_sharded.key}"
-                if flattened_range is not None:
+                if swiglu_factories is not None:
+                    sharded[f"weight{gemm_idx}"] = swiglu_factories[gemm_idx].build_fn(
+                        sharded_key,
+                        expert_view.view(base_sharded.local_shape),
+                        replica_id,
+                        None,
+                    )
+                elif flattened_range is not None:
                     sharded[f"weight{gemm_idx}"] = replace(
                         base_sharded,
                         key=sharded_key,
@@ -428,36 +442,93 @@ def make_whole_matrix_single_grouped_checkpoint_factory(param, expert_shards):
         else:
             views = list(tensor.unbind(0))
 
+        if getattr(tensor, "_gtp_native_fp8", False):
+            from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+                dequantize_gtp_native_fp8,
+            )
+
+            views = [dequantize_gtp_native_fp8(v) for v in views]
+
         assert len(views) == len(
             expert_shards
         ), f"Expected {len(expert_shards)} owned expert views, got {len(views)}."
-        return {
-            f"weight{gemm_idx}": replace(
-                base_sharded,
-                key=f"{key_prefix}{base_sharded.key}",
-                data=view,
-                dtype=view.dtype,
-                replica_id=replica_id,
-            )
-            for view, (gemm_idx, base_sharded) in zip(views, expert_shards)
-        }
+        sharded = {}
+        for view, (gemm_idx, base_sharded) in zip(views, expert_shards):
+            sharded_key = f"{key_prefix}{base_sharded.key}"
+            if swiglu_factories is not None:
+                sharded[f"weight{gemm_idx}"] = swiglu_factories[gemm_idx].build_fn(
+                    sharded_key, view, replica_id, None
+                )
+            else:
+                sharded[f"weight{gemm_idx}"] = replace(
+                    base_sharded,
+                    key=sharded_key,
+                    data=view,
+                    dtype=view.dtype,
+                    replica_id=replica_id,
+                )
+        return sharded
 
     def _merge_sharded_state_dict(state_dict):
-        loaded = [
-            state_dict[f"weight{gemm_idx}"]
-            for gemm_idx, _ in expert_shards
-            if f"weight{gemm_idx}" in state_dict
-        ]
+        loaded = []
+        for gemm_idx, _ in expert_shards:
+            sub_key = f"weight{gemm_idx}"
+            if sub_key not in state_dict:
+                continue
+            entry = state_dict[sub_key]
+            if swiglu_factories is not None:
+                entry = swiglu_factories[gemm_idx].merge_fn(entry)
+            loaded.append(entry)
         if loaded[0].ndim == 1:
             return torch.cat(loaded, dim=0)
         return torch.stack(loaded, dim=0)
 
-    return ShardedTensorFactory(
+    factory = ShardedTensorFactory(
         first_key,
         param,
         _build_sharded_state_dict,
         _merge_sharded_state_dict,
         replica_id=expert_shards[0][1].replica_id,
+    )
+    factory._is_whole_matrix_single_grouped = True
+    factory._expert_shards = expert_shards
+    return factory
+
+
+def apply_swiglu_to_whole_matrix_single_grouped_factory(
+    factory,
+    sharded_offsets,
+    singleton_local_shards: bool = False,
+    num_global_experts: int = 1,
+    local_expert_indices_offset: int = 0,
+    tp_group=None,
+    dp_group=None,
+):
+    """Wrap each owned expert in a single-grouped whole_matrix factory with SwiGLU splitting."""
+    from megatron.core.transformer.mlp import apply_swiglu_sharded_factory
+
+    expert_shards = factory._expert_shards
+    ep_axis = len(sharded_offsets)
+    swiglu_factories = {}
+    for gemm_idx, base_sharded in expert_shards:
+        if singleton_local_shards:
+            new_sharded_offsets = sharded_offsets
+        else:
+            new_sharded_offsets = (
+                *sharded_offsets,
+                (ep_axis, local_expert_indices_offset + gemm_idx, num_global_experts),
+            )
+        swiglu_factories[gemm_idx] = apply_swiglu_sharded_factory(
+            base_sharded,
+            new_sharded_offsets,
+            singleton_local_shards,
+            tp_group=tp_group,
+            dp_group=dp_group,
+        )
+    return make_whole_matrix_single_grouped_checkpoint_factory(
+        factory.data,
+        expert_shards,
+        swiglu_factories=swiglu_factories,
     )
 
 

@@ -1406,6 +1406,23 @@ class TEGroupedMLP(MegatronModule):
                                 tp_group=self.tp_group,
                                 dp_group=metadata['dp_cp_group'],
                             )
+                packed_key = f'{name}.weight'
+                if packed_key in sub_sd and getattr(
+                    sub_sd[packed_key], '_is_whole_matrix_single_grouped', False
+                ):
+                    from megatron.core.tensor_parallel.gtp_placements import (
+                        apply_swiglu_to_whole_matrix_single_grouped_factory,
+                    )
+
+                    sub_sd[packed_key] = apply_swiglu_to_whole_matrix_single_grouped_factory(
+                        sub_sd[packed_key],
+                        sharded_offsets=sharded_offsets,
+                        singleton_local_shards=singleton_local_shards,
+                        num_global_experts=num_global_experts,
+                        local_expert_indices_offset=local_expert_indices_offset,
+                        tp_group=self.tp_group,
+                        dp_group=metadata['dp_cp_group'],
+                    )
             if singleton_local_shards:
                 replace_prefix_for_sharding(sub_sd, '', f'{prefix}experts.')
             else:

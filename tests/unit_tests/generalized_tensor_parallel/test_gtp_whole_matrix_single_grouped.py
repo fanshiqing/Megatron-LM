@@ -27,19 +27,22 @@ from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 from megatron.core.tensor_parallel.gtp_placements import (
+    apply_swiglu_to_whole_matrix_single_grouped_factory,
     is_whole_matrix_single_grouped,
     make_whole_matrix_single_grouped_checkpoint_factory,
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
-from megatron.core.transformer.mlp import MLPSubmodules
+from megatron.core.transformer.mlp import MLPSubmodules, apply_swiglu_sharded_factory
 from megatron.core.transformer.moe.experts import (
     TEGroupedMLP,
     _te_grouped_tensor_supports_sharded_weights,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.utils import replace_prefix_for_sharding
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: F401
+    _requires_mxfp8,
     _torchrun_dist_init,
     reset_gtp_globals,
 )
@@ -192,6 +195,117 @@ def test_checkpoint_factory_roundtrip_multi_expert_and_optimizer():
     torch.testing.assert_close(loaded_1d["exp_avg_sq"], opt_1d, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("singleton_local_shards", [True, False])
+def test_checkpoint_factory_gated_singleton_and_stacked_roundtrip(singleton_local_shards):
+    """Gated FC1 single-grouped factory matches discrete SwiGLU keys/shapes and roundtrips."""
+    weight = torch.arange(2 * 8 * 4, dtype=torch.bfloat16).reshape(2, 8, 4)
+    num_global_experts = 4
+    if singleton_local_shards:
+        expert_shards = [
+            (
+                i,
+                ShardedTensor.from_rank_offsets(
+                    f"{i}.linear_fc1.weight",
+                    weight[i],
+                    replica_id=(0, 0, 0),
+                ),
+            )
+            for i in range(2)
+        ]
+    else:
+        expert_shards = [
+            (
+                i,
+                ShardedTensor.from_rank_offsets(
+                    "linear_fc1.weight",
+                    weight[i],
+                    (0, i, num_global_experts),
+                    replica_id=(0, 0, 0),
+                    prepend_axis_num=1,
+                ),
+            )
+            for i in range(2)
+        ]
+
+    base_factory = make_whole_matrix_single_grouped_checkpoint_factory(weight, expert_shards)
+    factory = apply_swiglu_to_whole_matrix_single_grouped_factory(
+        base_factory,
+        sharded_offsets=(),
+        singleton_local_shards=singleton_local_shards,
+        num_global_experts=num_global_experts,
+        local_expert_indices_offset=0,
+    )
+
+    # Mirror TEGroupedMLP.sharded_state_dict prefix renaming and compare against discrete SwiGLU.
+    sub_sd = {"linear_fc1.weight": factory}
+    discrete_sd = {}
+    for i, base_sharded in expert_shards:
+        offsets = () if singleton_local_shards else ((0, i, num_global_experts),)
+        discrete_sd[f"linear_fc1.weight{i}"] = apply_swiglu_sharded_factory(
+            base_sharded, offsets, singleton_local_shards
+        )
+    if singleton_local_shards:
+        replace_prefix_for_sharding(sub_sd, "", "mlp.experts.")
+        replace_prefix_for_sharding(discrete_sd, "", "mlp.experts.")
+    else:
+        replace_prefix_for_sharding(sub_sd, "linear_fc1.", "mlp.experts.linear_fc1.")
+        replace_prefix_for_sharding(discrete_sd, "linear_fc1.", "mlp.experts.linear_fc1.")
+
+    template_sd = {"linear_fc1.weight": sub_sd["linear_fc1.weight"]}
+    apply_factories(sub_sd)
+    apply_factories(discrete_sd)
+
+    built = sub_sd["linear_fc1.weight"]
+    assert set(built.keys()) == {"weight0", "weight1"}
+    for i in range(2):
+        packed_pair = built[f"weight{i}"]
+        disc_pair = discrete_sd[f"linear_fc1.weight{i}"]
+        assert len(packed_pair) == len(disc_pair) == 2
+        for p_sh, d_sh in zip(packed_pair, disc_pair):
+            assert p_sh.key == d_sh.key
+            assert p_sh.global_shape == d_sh.global_shape
+            assert p_sh.global_offset == d_sh.global_offset
+            torch.testing.assert_close(p_sh.data, d_sh.data, rtol=0, atol=0)
+        if singleton_local_shards:
+            assert packed_pair[0].key == f"mlp.experts.{i}.linear_fc1.weight_w"
+            assert packed_pair[1].key == f"mlp.experts.{i}.linear_fc1.weight_v"
+
+    # Cross-load discrete checkpoint tensors into the packed single-grouped weight.
+    loaded_from_discrete = {
+        "linear_fc1.weight": {
+            f"weight{i}": [t.data.clone() for t in discrete_sd[f"linear_fc1.weight{i}"]]
+            for i in range(2)
+        }
+    }
+    apply_factory_merges(loaded_from_discrete, template_sd)
+    torch.testing.assert_close(loaded_from_discrete["linear_fc1.weight"], weight, rtol=0, atol=0)
+
+    # 3D optimizer state (fully_reshardable) roundtrip with SwiGLU split.
+    opt_3d = torch.arange(weight.numel(), dtype=torch.float32).reshape(weight.shape)
+    opt_factory = make_sharded_optimizer_tensor(
+        template_sd["linear_fc1.weight"], opt_3d, prefix="optimizer.state.exp_avg"
+    )
+    opt_sd = {"exp_avg": opt_factory}
+    opt_template = {"exp_avg": opt_factory}
+    apply_factories(opt_sd)
+    built_opt = opt_sd["exp_avg"]
+    for i in range(2):
+        expected_base = (
+            f"optimizer.state.exp_avg.mlp.experts.{i}.linear_fc1.weight"
+            if singleton_local_shards
+            else "optimizer.state.exp_avg.mlp.experts.linear_fc1.weight"
+        )
+        assert built_opt[f"weight{i}"][0].key == (
+            f"{expected_base}_w" if singleton_local_shards else expected_base
+        )
+        assert built_opt[f"weight{i}"][1].key == (
+            f"{expected_base}_v" if singleton_local_shards else expected_base
+        )
+    loaded_opt = {"exp_avg": {k: [t.data.clone() for t in v] for k, v in built_opt.items()}}
+    apply_factory_merges(loaded_opt, opt_template)
+    torch.testing.assert_close(loaded_opt["exp_avg"], opt_3d, rtol=0, atol=0)
+
+
 def _build_expert_mlp_and_optimizer(
     *,
     egtp_size: int,
@@ -264,8 +378,16 @@ def _build_expert_mlp_and_optimizer(
 
 
 @pytest.mark.parametrize("fp32_accum_rs", [False, True])
-@pytest.mark.parametrize("mxfp8", [False, True])
+@pytest.mark.parametrize(
+    "mxfp8",
+    [
+        False,
+        pytest.param(True, marks=pytest.mark.launch_on_gb200),
+    ],
+)
 def test_single_grouped_whole_matrix_adamw_train_step_parity(monkeypatch, mxfp8, fp32_accum_rs):
+    if mxfp8:
+        _requires_mxfp8()
     if not is_te_min_version("2.14.0"):
         pytest.skip("requires transformer-engine>=2.14.0")
     if is_te_min_version("2.21"):
@@ -350,8 +472,12 @@ def test_single_grouped_whole_matrix_adamw_train_step_parity(monkeypatch, mxfp8,
         assert torch.isfinite(after_fc1).all()
 
         # Check distributed checkpointing sharded_state_dict through apply_factories / merges.
+        ckpt_metadata = {
+            "dp_cp_group": pg_collection.dp_cp,
+            "distrib_optim_sharding_type": "fully_reshardable",
+        }
         sharded_sd = ddp_single.module.sharded_state_dict(
-            prefix="experts.", metadata={"dp_cp_group": pg_collection.dp_cp}
+            prefix="experts.", metadata=ckpt_metadata
         )
         assert "experts.linear_fc1.weight" in sharded_sd
         factory = sharded_sd["experts.linear_fc1.weight"]
@@ -360,7 +486,7 @@ def test_single_grouped_whole_matrix_adamw_train_step_parity(monkeypatch, mxfp8,
         expanded = built_sd["experts.linear_fc1.weight"]
         assert len(expanded) == owned_k
 
-        opt_sd = opt_single.sharded_state_dict(sharded_sd)
+        opt_sd = opt_single.sharded_state_dict(sharded_sd, metadata=ckpt_metadata)
         apply_factories(opt_sd)
 
         # Compare against discrete whole_matrix starting from the exact same owned expert weights.

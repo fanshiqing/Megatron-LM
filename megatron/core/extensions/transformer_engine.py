@@ -3683,10 +3683,10 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 grouped_splits = grouped_split_cache[param_name]
                 return grouped_splits[gemm_idx]
 
-            from megatron.core.tensor_parallel.gtp_placements import (
-                is_whole_matrix_single_grouped,
+            from megatron.core.tensor_parallel.gtp_ckpt_util import (
                 make_whole_matrix_single_grouped_checkpoint_factory,
             )
+            from megatron.core.tensor_parallel.gtp_placements import is_whole_matrix_single_grouped
 
             raw_weight = full_state_dict.get("weight", None)
             is_wm_single = raw_weight is not None and is_whole_matrix_single_grouped(raw_weight)

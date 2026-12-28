@@ -1175,6 +1175,21 @@ def is_gtp_param(param) -> bool:
     return getattr(param, "is_gtp_weight_remat", False)
 
 
+def _gtp_unwrap_base_cls(param) -> type:
+    """Return the underlying TE tensor class beneath GTP / single-grouped wrapper subclasses."""
+    sub_cls = type(param)
+    if not sub_cls.__name__.startswith("GTP"):
+        return sub_cls
+    return next(
+        (
+            cls
+            for cls in sub_cls.__mro__[1:]
+            if not cls.__name__.startswith(("GTP", "_WholeMatrixSingleGrouped"))
+        ),
+        sub_cls,
+    )
+
+
 def dequantize_gtp_native_fp8(param):
     """Dequantize a native-FP8 GTP shard, retaining compatibility with older TE dispatch."""
     from megatron.core.fp8_utils import dequantize_fp8_tensor
@@ -1184,16 +1199,9 @@ def dequantize_gtp_native_fp8(param):
         return dequantize_fp8_tensor(param)
 
     sub_cls = type(param)
-    if not sub_cls.__name__.startswith("GTP"):
+    base_cls = _gtp_unwrap_base_cls(param)
+    if base_cls is sub_cls:
         return dequantize_fp8_tensor(param)
-    base_cls = next(
-        (
-            cls
-            for cls in sub_cls.__mro__[1:]
-            if not cls.__name__.startswith(("GTP", "_WholeMatrixSingleGrouped"))
-        ),
-        sub_cls,
-    )
     param.__class__ = base_cls
     try:
         return dequantize_fp8_tensor(param)
@@ -1218,16 +1226,7 @@ def gtp_native_fp8_load_context(module):
     for param in module.parameters(recurse=True):
         if is_gtp_param(param) and is_float8tensor(param):
             sub_cls = type(param)
-            if not sub_cls.__name__.startswith("GTP"):
-                continue
-            base_cls = next(
-                (
-                    cls
-                    for cls in sub_cls.__mro__[1:]
-                    if not cls.__name__.startswith(("GTP", "_WholeMatrixSingleGrouped"))
-                ),
-                sub_cls,
-            )
+            base_cls = _gtp_unwrap_base_cls(param)
             if base_cls is not sub_cls:
                 param.__class__ = base_cls
                 swapped.append((param, sub_cls))

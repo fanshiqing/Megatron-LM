@@ -27,11 +27,11 @@ from megatron.core.fp8_utils import is_grouped_mxfp8tensor
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
-from megatron.core.tensor_parallel.gtp_placements import (
+from megatron.core.tensor_parallel.gtp_ckpt_util import (
     apply_swiglu_to_whole_matrix_single_grouped_factory,
-    is_whole_matrix_single_grouped,
     make_whole_matrix_single_grouped_checkpoint_factory,
 )
+from megatron.core.tensor_parallel.gtp_placements import is_whole_matrix_single_grouped
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.mlp import MLPSubmodules, apply_swiglu_sharded_factory
@@ -171,21 +171,9 @@ def test_checkpoint_factory_roundtrip_multi_expert_and_optimizer():
     apply_factory_merges(loaded_opt, opt_template)
     torch.testing.assert_close(loaded_opt["exp_avg"], opt_3d, rtol=0, atol=0)
 
-    # 1D flattened optimizer state roundtrip without key collision.
-    opt_1d = torch.arange(weight.numel(), dtype=torch.float32)
-    opt_1d_factory = make_sharded_optimizer_tensor(
-        factory, opt_1d, prefix="optimizer.state.exp_avg_sq"
-    )
-    opt_1d_sd = {"exp_avg_sq": opt_1d_factory}
-    opt_1d_template = {"exp_avg_sq": opt_1d_factory}
-    apply_factories(opt_1d_sd)
-    built_1d = opt_1d_sd["exp_avg_sq"]
-    assert set(built_1d.keys()) == {"weight0", "weight1"}
-    for sub_key in ("weight0", "weight1"):
-        assert built_1d[sub_key].key == "optimizer.state.exp_avg_sq.experts.linear_fc1.weight"
-    loaded_1d = {"exp_avg_sq": {k: v.data.clone() for k, v in built_1d.items()}}
-    apply_factory_merges(loaded_1d, opt_1d_template)
-    torch.testing.assert_close(loaded_1d["exp_avg_sq"], opt_1d, rtol=0, atol=0)
+    # Legacy flattened_range is rejected in favor of fully_reshardable 3D optimizer states.
+    with pytest.raises(NotImplementedError, match="fully_reshardable"):
+        apply_factories({"exp_avg_sq": replace(opt_factory, flattened_range=slice(0, 4))})
 
 
 @pytest.mark.parametrize("singleton_local_shards", [True, False])

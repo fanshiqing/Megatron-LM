@@ -1409,7 +1409,7 @@ class TEGroupedMLP(MegatronModule):
                 if packed_key in sub_sd and getattr(
                     sub_sd[packed_key], '_is_whole_matrix_single_grouped', False
                 ):
-                    from megatron.core.tensor_parallel.gtp_placements import (
+                    from megatron.core.tensor_parallel.gtp_ckpt_util import (
                         apply_swiglu_to_whole_matrix_single_grouped_factory,
                     )
 

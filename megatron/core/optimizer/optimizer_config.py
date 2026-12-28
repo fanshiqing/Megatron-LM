@@ -868,10 +868,11 @@ class OptimizerConfig:
     ) -> None:
         """Check model-dependent constraints at the native or legacy model boundary."""
         will_be_layer_wise = self.uses_layer_wise_distributed_optimizer()
+        expert_muon_tp_mode = self.muon_expert_tp_mode or self.muon_tp_mode
         assert not (
             will_be_layer_wise
             and moe_single_grouped_weight
-            and self.muon_tp_mode != 'layer_sharded'
+            and expert_muon_tp_mode != 'layer_sharded'
         ), (
             "The LayerWise distributed optimizer supports --moe-single-grouped-weight only with "
             "--muon-tp-mode layer_sharded, which runs Newton-Schulz on every [N, K] expert of "

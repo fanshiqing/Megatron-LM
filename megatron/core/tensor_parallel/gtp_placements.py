@@ -337,46 +337,86 @@ def _single_grouped_subclass(base_cls: type) -> type:
 
 def make_whole_matrix_single_grouped_checkpoint_factory(param, expert_shards):
     """Build a ShardedTensorFactory mapping owned single-GroupedTensor slices to per-expert keys."""
-    from megatron.core.dist_checkpointing.mapping import ShardedTensorFactory
+    import math
+
+    from megatron.core.dist_checkpointing.mapping import ReplicaId, ShardedTensorFactory
 
     if not expert_shards:
         raise ValueError("expert_shards must be non-empty.")
 
-    def _build_sharded_state_dict(tensor: torch.Tensor):
+    first_key = expert_shards[0][1].key
+
+    def _derive_key_prefix(key: str) -> str:
+        if key == first_key:
+            return ""
+        if key.endswith(f".{first_key}"):
+            return key[: -len(first_key)]
+        return f"{key}."
+
+    def _build_sharded_state_dict(
+        key: str,
+        tensor: torch.Tensor,
+        replica_id: ReplicaId,
+        flattened_range: slice | None,
+    ):
+        key_prefix = _derive_key_prefix(key)
         if tensor.ndim == 1:
             # Flattened optimizer state (e.g. AdamW exp_avg/exp_avg_sq) for the k owned experts.
             num_owned = len(expert_shards)
-            assert tensor.numel() % num_owned == 0, (
-                f"Expected flattened single-grouped tensor ({tensor.numel()}) to divide evenly "
-                f"across {num_owned} owned experts."
-            )
-            per_expert_numel = tensor.numel() // num_owned
-            sharded = {}
-            for local_idx, (_, base_sharded) in enumerate(expert_shards):
-                start = local_idx * per_expert_numel
-                stop = start + per_expert_numel
-                expert_view = tensor[start:stop]
-                sharded[base_sharded.key] = replace(
-                    base_sharded,
-                    data=expert_view,
-                    dtype=expert_view.dtype,
-                    local_shape=expert_view.shape,
-                    global_shape=(
-                        (base_sharded.global_shape[0], per_expert_numel)
-                        if len(base_sharded.global_shape) > 1
-                        else (base_sharded.global_shape[0] * per_expert_numel,)
-                    ),
-                    global_offset=(
-                        (base_sharded.global_offset[0], 0)
-                        if len(base_sharded.global_offset) > 1
-                        else base_sharded.global_offset
-                    ),
-                    axis_fragmentations=(
-                        (base_sharded.axis_fragmentations[0], 1)
-                        if len(base_sharded.axis_fragmentations) > 1
-                        else base_sharded.axis_fragmentations
-                    ),
+            per_expert_numel = math.prod(expert_shards[0][1].local_shape)
+            total_numel = num_owned * per_expert_numel
+            if flattened_range is not None:
+                r_start = 0 if flattened_range.start is None else flattened_range.start
+                r_stop = total_numel if flattened_range.stop is None else flattened_range.stop
+            else:
+                assert tensor.numel() == total_numel, (
+                    f"Expected flattened single-grouped tensor ({tensor.numel()}) to match "
+                    f"{num_owned} owned experts of {per_expert_numel} elements each."
                 )
+                r_start, r_stop = 0, total_numel
+            sharded = {}
+            for local_idx, (gemm_idx, base_sharded) in enumerate(expert_shards):
+                e_start = local_idx * per_expert_numel
+                e_stop = e_start + per_expert_numel
+                ov_start = max(r_start, e_start)
+                ov_stop = min(r_stop, e_stop)
+                if ov_start >= ov_stop:
+                    continue
+                expert_view = tensor[ov_start - r_start : ov_stop - r_start]
+                sharded_key = f"{key_prefix}{base_sharded.key}"
+                if flattened_range is not None:
+                    sharded[f"weight{gemm_idx}"] = replace(
+                        base_sharded,
+                        key=sharded_key,
+                        data=expert_view,
+                        dtype=expert_view.dtype,
+                        replica_id=replica_id,
+                        flattened_range=slice(ov_start - e_start, ov_stop - e_start),
+                    )
+                else:
+                    sharded[f"weight{gemm_idx}"] = replace(
+                        base_sharded,
+                        key=sharded_key,
+                        data=expert_view,
+                        dtype=expert_view.dtype,
+                        local_shape=expert_view.shape,
+                        global_shape=(
+                            (base_sharded.global_shape[0], per_expert_numel)
+                            if len(base_sharded.global_shape) > 1
+                            else (base_sharded.global_shape[0] * per_expert_numel,)
+                        ),
+                        global_offset=(
+                            (base_sharded.global_offset[0], 0)
+                            if len(base_sharded.global_offset) > 1
+                            else base_sharded.global_offset
+                        ),
+                        axis_fragmentations=(
+                            (base_sharded.axis_fragmentations[0], 1)
+                            if len(base_sharded.axis_fragmentations) > 1
+                            else base_sharded.axis_fragmentations
+                        ),
+                        replica_id=replica_id,
+                    )
             return sharded
 
         if hasattr(tensor, "checkpoint_expert_views"):
@@ -392,17 +432,26 @@ def make_whole_matrix_single_grouped_checkpoint_factory(param, expert_shards):
             expert_shards
         ), f"Expected {len(expert_shards)} owned expert views, got {len(views)}."
         return {
-            base_sharded.key: replace(base_sharded, data=view, dtype=view.dtype)
-            for view, (_, base_sharded) in zip(views, expert_shards)
+            f"weight{gemm_idx}": replace(
+                base_sharded,
+                key=f"{key_prefix}{base_sharded.key}",
+                data=view,
+                dtype=view.dtype,
+                replica_id=replica_id,
+            )
+            for view, (gemm_idx, base_sharded) in zip(views, expert_shards)
         }
 
     def _merge_sharded_state_dict(state_dict):
-        loaded = [state_dict[base_sharded.key] for _, base_sharded in expert_shards]
+        loaded = [
+            state_dict[f"weight{gemm_idx}"]
+            for gemm_idx, _ in expert_shards
+            if f"weight{gemm_idx}" in state_dict
+        ]
         if loaded[0].ndim == 1:
             return torch.cat(loaded, dim=0)
         return torch.stack(loaded, dim=0)
 
-    first_key = expert_shards[0][1].key
     return ShardedTensorFactory(
         first_key,
         param,

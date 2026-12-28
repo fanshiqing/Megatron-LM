@@ -245,18 +245,19 @@ class GroupedMLPSubmodules:
 def _te_grouped_tensor_supports_sharded_weights() -> bool:
     """Whether TE threads the sharded parameters through its grouped-tensor path.
 
-    Added by https://github.com/NVIDIA/TransformerEngine/pull/3517.
-
-    TODO: replace with ``is_te_min_version`` once that fix ships in a bumped TE release. Fixed
-    and unfixed builds both report 2.20.0.dev0 today, so no version can distinguish them yet.
+    Added by https://github.com/NVIDIA/TransformerEngine/pull/3517. TE >= 2.21 includes
+    the fix (and TE 2.22 refactored ``_forward_grouped_tensor`` to take ``fwd_args``
+    instead of ``is_dist_weight``); on 2.20 prerelease builds we probe the signature.
     """
+    if is_te_min_version("2.21"):
+        return True
     try:
         from transformer_engine.pytorch.module.grouped_linear import _GroupedLinear
 
         signature = inspect.signature(_GroupedLinear._forward_grouped_tensor)
     except (ImportError, AttributeError, ValueError):
         return False
-    return "is_dist_weight" in signature.parameters
+    return "is_dist_weight" in signature.parameters or "fwd_args" in signature.parameters
 
 
 class _VirtualExpertFC2WgradStore:

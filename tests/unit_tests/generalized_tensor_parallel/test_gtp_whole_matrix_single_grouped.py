@@ -3,6 +3,7 @@
 """Tests for moe_single_grouped_weight + whole_matrix GTP storage with AdamW and BF16/MXFP8."""
 
 from contextlib import nullcontext
+from dataclasses import replace
 
 import pytest
 import torch
@@ -10,6 +11,12 @@ import transformer_engine.pytorch as te
 from transformer_engine.common.recipe import MXFP8BlockScaling
 
 from megatron.core import parallel_state
+from megatron.core.dist_checkpointing.mapping import (
+    ShardedTensor,
+    apply_factories,
+    apply_factory_merges,
+)
+from megatron.core.dist_checkpointing.optimizer import make_sharded_optimizer_tensor
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelGroupedLinear,
@@ -19,7 +26,10 @@ from megatron.core.fp8_utils import is_grouped_mxfp8tensor
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
-from megatron.core.tensor_parallel.gtp_placements import is_whole_matrix_single_grouped
+from megatron.core.tensor_parallel.gtp_placements import (
+    is_whole_matrix_single_grouped,
+    make_whole_matrix_single_grouped_checkpoint_factory,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.mlp import MLPSubmodules
@@ -104,6 +114,84 @@ def test_config_validation_single_grouped_whole_matrix():
         )
 
 
+def test_checkpoint_factory_roundtrip_multi_expert_and_optimizer():
+    """ShardedTensorFactory preserves distinct owned experts and optimizer prefixes."""
+    weight = torch.stack(
+        [
+            torch.full((4, 8), 10.0, dtype=torch.bfloat16),
+            torch.full((4, 8), 20.0, dtype=torch.bfloat16),
+        ],
+        dim=0,
+    )
+    expert_shards = [
+        (
+            gemm_idx,
+            ShardedTensor.from_rank_offsets(
+                "experts.linear_fc1.weight",
+                weight[gemm_idx],
+                (0, gemm_idx, 4),
+                replica_id=(0, 0, 0),
+                prepend_axis_num=1,
+            ),
+        )
+        for gemm_idx in range(2)
+    ]
+    factory = make_whole_matrix_single_grouped_checkpoint_factory(weight, expert_shards)
+
+    # Model state roundtrip through apply_factories / apply_factory_merges.
+    model_sd = {"experts.linear_fc1.weight": factory}
+    model_template = {"experts.linear_fc1.weight": factory}
+    apply_factories(model_sd)
+    built_model = model_sd["experts.linear_fc1.weight"]
+    assert set(built_model.keys()) == {"weight0", "weight1"}
+    for idx, sub_key in enumerate(("weight0", "weight1")):
+        sh_ten = built_model[sub_key]
+        sh_ten.validate_metadata_integrity()
+        assert sh_ten.key == "experts.linear_fc1.weight"
+        assert sh_ten.global_offset == (idx, 0, 0)
+    loaded_model = {
+        "experts.linear_fc1.weight": {k: v.data.clone() for k, v in built_model.items()}
+    }
+    apply_factory_merges(loaded_model, model_template)
+    torch.testing.assert_close(loaded_model["experts.linear_fc1.weight"], weight, rtol=0, atol=0)
+
+    # 3D optimizer state (fs_model_space) preserves optimizer prefix and custom replica_id.
+    opt_3d = torch.arange(weight.numel(), dtype=torch.float32).reshape(weight.shape)
+    opt_factory = replace(
+        make_sharded_optimizer_tensor(factory, opt_3d, prefix="optimizer.state.exp_avg"),
+        replica_id=(0, 0, 3),
+    )
+    opt_sd = {"exp_avg": opt_factory}
+    opt_template = {"exp_avg": opt_factory}
+    apply_factories(opt_sd)
+    built_opt = opt_sd["exp_avg"]
+    assert set(built_opt.keys()) == {"weight0", "weight1"}
+    for sub_key in ("weight0", "weight1"):
+        sh_ten = built_opt[sub_key]
+        sh_ten.validate_metadata_integrity()
+        assert sh_ten.key == "optimizer.state.exp_avg.experts.linear_fc1.weight"
+        assert sh_ten.replica_id == (0, 0, 3)
+    loaded_opt = {"exp_avg": {k: v.data.clone() for k, v in built_opt.items()}}
+    apply_factory_merges(loaded_opt, opt_template)
+    torch.testing.assert_close(loaded_opt["exp_avg"], opt_3d, rtol=0, atol=0)
+
+    # 1D flattened optimizer state roundtrip without key collision.
+    opt_1d = torch.arange(weight.numel(), dtype=torch.float32)
+    opt_1d_factory = make_sharded_optimizer_tensor(
+        factory, opt_1d, prefix="optimizer.state.exp_avg_sq"
+    )
+    opt_1d_sd = {"exp_avg_sq": opt_1d_factory}
+    opt_1d_template = {"exp_avg_sq": opt_1d_factory}
+    apply_factories(opt_1d_sd)
+    built_1d = opt_1d_sd["exp_avg_sq"]
+    assert set(built_1d.keys()) == {"weight0", "weight1"}
+    for sub_key in ("weight0", "weight1"):
+        assert built_1d[sub_key].key == "optimizer.state.exp_avg_sq.experts.linear_fc1.weight"
+    loaded_1d = {"exp_avg_sq": {k: v.data.clone() for k, v in built_1d.items()}}
+    apply_factory_merges(loaded_1d, opt_1d_template)
+    torch.testing.assert_close(loaded_1d["exp_avg_sq"], opt_1d, rtol=0, atol=0)
+
+
 def _build_expert_mlp_and_optimizer(
     *,
     egtp_size: int,
@@ -178,8 +266,14 @@ def _build_expert_mlp_and_optimizer(
 @pytest.mark.parametrize("fp32_accum_rs", [False, True])
 @pytest.mark.parametrize("mxfp8", [False, True])
 def test_single_grouped_whole_matrix_adamw_train_step_parity(monkeypatch, mxfp8, fp32_accum_rs):
-    if not is_te_min_version("2.14.0") or not _te_grouped_tensor_supports_sharded_weights():
-        pytest.skip("requires TE with single_grouped_weight and DistributedWeight support")
+    if not is_te_min_version("2.14.0"):
+        pytest.skip("requires transformer-engine>=2.14.0")
+    if is_te_min_version("2.21"):
+        assert _te_grouped_tensor_supports_sharded_weights(), (
+            "_te_grouped_tensor_supports_sharded_weights() returned False on TE >= 2.21"
+        )
+    elif not _te_grouped_tensor_supports_sharded_weights():
+        pytest.skip("requires TE with DistributedWeight support on the GroupedTensor path")
     world = torch.distributed.group.WORLD
     if world.size() < 2:
         pytest.skip("requires world size >= 2")
@@ -255,19 +349,19 @@ def test_single_grouped_whole_matrix_adamw_train_step_parity(monkeypatch, mxfp8,
         ), "AdamW step did not update single-grouped weight"
         assert torch.isfinite(after_fc1).all()
 
-        # Check distributed checkpointing sharded_state_dict structure.
+        # Check distributed checkpointing sharded_state_dict through apply_factories / merges.
         sharded_sd = ddp_single.module.sharded_state_dict(
             prefix="experts.", metadata={"dp_cp_group": pg_collection.dp_cp}
         )
         assert "experts.linear_fc1.weight" in sharded_sd
         factory = sharded_sd["experts.linear_fc1.weight"]
-        expanded = factory.build_fn(fc1_w)
+        built_sd = {"experts.linear_fc1.weight": factory}
+        apply_factories(built_sd)
+        expanded = built_sd["experts.linear_fc1.weight"]
         assert len(expanded) == owned_k
-        flat_opt_state = torch.arange(fc1_w.numel(), dtype=torch.float32, device="cuda")
-        expanded_opt = factory.build_fn(flat_opt_state)
-        assert len(expanded_opt) == owned_k
-        merged_opt = factory.merge_fn({k: v.data for k, v in expanded_opt.items()})
-        torch.testing.assert_close(merged_opt, flat_opt_state, rtol=0, atol=0)
+
+        opt_sd = opt_single.sharded_state_dict(sharded_sd)
+        apply_factories(opt_sd)
 
         # Compare against discrete whole_matrix starting from the exact same owned expert weights.
         del opt_single, ddp_single

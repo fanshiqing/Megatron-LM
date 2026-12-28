@@ -25,7 +25,12 @@ from megatron.core.full_cuda_graph import FullIterationGradCopy
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_single_rank
 
-from ..fp8_utils import is_blockwise_float8tensor, is_grouped_tensor, is_mxfp8tensor
+from ..fp8_utils import (
+    is_blockwise_float8tensor,
+    is_grouped_mxfp8tensor,
+    is_grouped_tensor,
+    is_mxfp8tensor,
+)
 from .clip_grads import count_zeros_fp32, get_grad_norm_fp32
 from .optimizer import (
     ChainedOptimizer,
@@ -979,7 +984,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 for param in group['params']:
                     if not _param_uses_quantized_storage(param):
                         continue
-                    if is_mxfp8tensor(param) and reuse_grad_buf:
+                    if (is_mxfp8tensor(param) or is_grouped_mxfp8tensor(param)) and reuse_grad_buf:
                         continue
                     hint = (
                         "Use --layer-wise-param-layout compact, which gathers "

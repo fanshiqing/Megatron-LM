@@ -26,6 +26,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_single_rank
 
 from ..fp8_utils import (
+    get_grouped_quantized_members,
     is_blockwise_float8tensor,
     is_grouped_mxfp8tensor,
     is_grouped_tensor,
@@ -985,6 +986,8 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                     if not _param_uses_quantized_storage(param):
                         continue
                     if (is_mxfp8tensor(param) or is_grouped_mxfp8tensor(param)) and reuse_grad_buf:
+                        if is_grouped_mxfp8tensor(param):
+                            get_grouped_quantized_members(param, create_if_missing=True)
                         continue
                     hint = (
                         "Use --layer-wise-param-layout compact, which gathers "

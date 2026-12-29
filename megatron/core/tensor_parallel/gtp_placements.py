@@ -325,38 +325,74 @@ class WholeMatrixPlacement(GTPPlacement):
 
         Dense tensors contribute their values; native MXFP8 contributes data and scales for
         one direction. Packing, collective and unpacking are ordered on the caller's GTP stream.
+        When ``len(weights)`` is not divisible by ``group.size()``, the symmetric core
+        ``base * group.size()`` experts use ``all_gather_into_tensor`` and the ``rem`` remainder
+        experts use coalesced per-owner ``broadcast`` (zero padding overhead).
         """
         group = weights[0].group
-        slices = self._owner_slices(len(weights), group.size(), self.owner_offset)
-        owned = slices[group.rank()]
-        max_owned = max(s.stop - s.start for s in slices)
+        group_size = group.size()
+        rank = group.rank()
+        base, rem = divmod(len(weights), group_size)
+        core_end = base * group_size
         unit_sizes = [t.numel() for t in self._gather_components(outputs[0], fwd=fwd)]
         unit_bytes = sum(unit_sizes)
-        slot_bytes = max_owned * unit_bytes
-        # Match row_shard's ordinary AG outputs; registering the packed AG buffer slows it down.
-        packed = torch.empty(
-            (slot_bytes * group.size(),), dtype=torch.uint8, device=weights[0].device
-        )
-        slot = packed[group.rank() * slot_bytes : (group.rank() + 1) * slot_bytes]
-        sources = [
-            part
-            for weight in weights[owned]
-            for part in self._gather_components(weight, fwd=fwd)
-        ]
-        if sources:
-            n_owned = owned.stop - owned.start
-            torch.cat(sources, out=slot[: n_owned * unit_bytes])
-        torch.distributed.all_gather_into_tensor(packed, slot, group=group)
-        targets = [part for out in outputs for part in self._gather_components(out, fwd=fwd)]
-        if len(weights) == group.size() * max_owned:
-            pieces = packed.split([t.numel() for t in targets])
+        device = weights[0].device
+
+        packed = None
+        slot = None
+        if base:
+            slot_bytes = base * unit_bytes
+            # Match row_shard's ordinary AG outputs; registering the packed AG buffer slows it down.
+            packed = torch.empty((slot_bytes * group_size,), dtype=torch.uint8, device=device)
+            slot = packed[rank * slot_bytes : (rank + 1) * slot_bytes]
+            core_owned = slice(rank * base, (rank + 1) * base)
+            sources = [
+                part
+                for weight in weights[core_owned]
+                for part in self._gather_components(weight, fwd=fwd)
+            ]
+            torch.cat(sources, out=slot)
+
+        rem_buf = None
+        if rem:
+            rem_buf = torch.empty((rem * unit_bytes,), dtype=torch.uint8, device=device)
+            for j in range(rem):
+                owner = (self.owner_offset + j) % group_size
+                if rank == owner:
+                    torch.cat(
+                        self._gather_components(weights[core_end + j], fwd=fwd),
+                        out=rem_buf[j * unit_bytes : (j + 1) * unit_bytes],
+                    )
+
+        if rem == 0:
+            torch.distributed.all_gather_into_tensor(packed, slot, group=group)
         else:
-            pieces = []
-            for rank, s in enumerate(slices):
-                n_r = s.stop - s.start
-                if n_r:
-                    rank_buf = packed[rank * slot_bytes : rank * slot_bytes + n_r * unit_bytes]
-                    pieces.extend(rank_buf.split(unit_sizes * n_r))
+            with torch.distributed._coalescing_manager(group=group, async_ops=False):
+                if base:
+                    torch.distributed.all_gather_into_tensor(packed, slot, group=group)
+                for j in range(rem):
+                    owner = (self.owner_offset + j) % group_size
+                    src_global = torch.distributed.get_global_rank(group, owner)
+                    torch.distributed.broadcast(
+                        rem_buf[j * unit_bytes : (j + 1) * unit_bytes],
+                        src=src_global,
+                        group=group,
+                    )
+
+        targets = []
+        pieces = []
+        if base:
+            core_targets = [
+                part for out in outputs[:core_end] for part in self._gather_components(out, fwd=fwd)
+            ]
+            targets.extend(core_targets)
+            pieces.extend(packed.split([t.numel() for t in core_targets]))
+        if rem:
+            rem_targets = [
+                part for out in outputs[core_end:] for part in self._gather_components(out, fwd=fwd)
+            ]
+            targets.extend(rem_targets)
+            pieces.extend(rem_buf.split([t.numel() for t in rem_targets]))
         torch._foreach_copy_(targets, pieces)
         return GTPCollectiveResult(outputs)
 
@@ -369,67 +405,117 @@ class WholeMatrixPlacement(GTPPlacement):
         results have zero rows, matching their empty local shard parameters. With
         ``fp32_accumulation`` the stack is exchanged with one all-to-all and summed locally in
         FP32 (the one-shot path ``row_shard`` uses), and the owners' results are FP32.
+        When ``len(weights)`` is not divisible by ``group.size()``, the symmetric core uses
+        ``reduce_scatter_tensor`` and the ``rem`` remainder experts use coalesced per-owner
+        ``reduce`` (zero padding overhead).
         """
         del alloc_scratch
         group = weights[0].group
-        slices = self._owner_slices(len(weights), group.size(), self.owner_offset)
-        owned = slices[group.rank()]
-        n_owned = owned.stop - owned.start
-        max_owned = max(s.stop - s.start for s in slices)
+        group_size = group.size()
+        rank = group.rank()
+        base, rem = divmod(len(weights), group_size)
+        core_end = base * group_size
+        per_rank = self._owner_indices(len(weights), group_size, self.owner_offset)
+        owned_idxs = per_rank[rank]
         if fp32_accumulation and any(
-            out is not None and out.dtype != torch.float32 for out in outputs[owned]
+            outputs[idx] is not None and outputs[idx].dtype != torch.float32 for idx in owned_idxs
         ):
             raise RuntimeError("[GTP] fp32-accumulating reduce-scatter needs an FP32 output buffer")
-        device = grads[0].device
-        padded_len = group.size() * max_owned
-        stacked = self._rs_buffer((padded_len, *grads[0].shape), grads[0].dtype, device, group)
-        if len(grads) == padded_len:
-            torch.stack(grads, out=stacked)
-        else:
-            dst_views = [
-                stacked[rank * max_owned + j]
-                for rank, s in enumerate(slices)
-                for j in range(s.stop - s.start)
-            ]
-            torch._foreach_copy_(dst_views, grads)
-        shape = (max_owned, *stacked.shape[1:])
-        if fp32_accumulation:
-            from megatron.core.distributed.reduce_scatter_with_fp32_accumulation import (
-                reduce_scatter_with_fp32_accumulation,
-            )
 
-            reduced = torch.empty(shape, dtype=torch.float32, device=stacked.device)
-            reduce_scatter_with_fp32_accumulation(
-                reduced, stacked, op=torch.distributed.ReduceOp.SUM, group=group, async_op=False
-            )
-        else:
-            reduced = self._rs_buffer(shape, stacked.dtype, device, group)
+        device = grads[0].device
+        grad_shape = grads[0].shape
+        grad_dtype = grads[0].dtype
+        out_dtype = torch.float32 if fp32_accumulation else grad_dtype
+        release_bufs = []
+
+        stacked = None
+        reduced = None
+        if base:
+            stacked = self._rs_buffer((core_end, *grad_shape), grad_dtype, device, group)
+            torch.stack(grads[:core_end], out=stacked)
+            release_bufs.append(stacked)
+            core_out_shape = (base, *grad_shape)
+            if fp32_accumulation:
+                reduced = torch.empty(core_out_shape, dtype=torch.float32, device=device)
+            else:
+                reduced = self._rs_buffer(core_out_shape, grad_dtype, device, group)
+                release_bufs.append(reduced)
+
+        rem_buf = None
+        if rem:
+            if fp32_accumulation:
+                rem_buf = torch.stack([g.float() for g in grads[core_end:]])
+            else:
+                rem_buf = self._rs_buffer((rem, *grad_shape), grad_dtype, device, group)
+                torch.stack(grads[core_end:], out=rem_buf)
+                release_bufs.append(rem_buf)
+
+        if fp32_accumulation:
+            if base:
+                from megatron.core.distributed.reduce_scatter_with_fp32_accumulation import (
+                    reduce_scatter_with_fp32_accumulation,
+                )
+
+                reduce_scatter_with_fp32_accumulation(
+                    reduced, stacked, op=torch.distributed.ReduceOp.SUM, group=group, async_op=False
+                )
+            if rem:
+                with torch.distributed._coalescing_manager(group=group, async_ops=False):
+                    for j in range(rem):
+                        owner = (self.owner_offset + j) % group_size
+                        dst_global = torch.distributed.get_global_rank(group, owner)
+                        torch.distributed.reduce(
+                            rem_buf[j],
+                            dst=dst_global,
+                            op=torch.distributed.ReduceOp.SUM,
+                            group=group,
+                        )
+        elif rem == 0:
             torch.distributed.reduce_scatter_tensor(reduced, stacked, group=group)
+        else:
+            with torch.distributed._coalescing_manager(group=group, async_ops=False):
+                if base:
+                    torch.distributed.reduce_scatter_tensor(reduced, stacked, group=group)
+                for j in range(rem):
+                    owner = (self.owner_offset + j) % group_size
+                    dst_global = torch.distributed.get_global_rank(group, owner)
+                    torch.distributed.reduce(
+                        rem_buf[j],
+                        dst=dst_global,
+                        op=torch.distributed.ReduceOp.SUM,
+                        group=group,
+                    )
+
         outputs = [
-            torch.empty(w.shape, dtype=reduced.dtype, device=stacked.device) if out is None else out
+            torch.empty(w.shape, dtype=out_dtype, device=device) if out is None else out
             for w, out in zip(weights, outputs)
         ]
-        if n_owned:
-            torch._foreach_copy_(outputs[owned], list(reduced[:n_owned].unbind(0)))
-        self._release(stacked, reduced)
+        copy_dsts = []
+        copy_srcs = []
+        if base:
+            core_owned = slice(rank * base, (rank + 1) * base)
+            copy_dsts.extend(outputs[core_owned])
+            copy_srcs.extend(reduced.unbind(0))
+        if rem:
+            for j in range(rem):
+                if (self.owner_offset + j) % group_size == rank:
+                    copy_dsts.append(outputs[core_end + j])
+                    copy_srcs.append(rem_buf[j])
+        if copy_dsts:
+            torch._foreach_copy_(copy_dsts, copy_srcs)
+        if release_bufs:
+            self._release(*release_bufs)
         return GTPCollectiveResult(outputs)
 
     @staticmethod
-    def _owner_slices(num_weights: int, group_size: int, owner_offset: int = 0) -> list[slice]:
-        """Contiguous owner-major slices per EGTP rank, rotating extras when uneven."""
+    def _owner_indices(num_weights: int, group_size: int, owner_offset: int = 0) -> list[list[int]]:
+        """Expert indices owned by each EGTP rank: symmetric core + rotating remainder."""
         base, rem = divmod(num_weights, group_size)
-        slices = []
-        start = 0
-        for rank in range(group_size):
-            count = base + (1 if ((rank - owner_offset) % group_size) < rem else 0)
-            slices.append(slice(start, start + count))
-            start += count
-        return slices
-
-    def _owned(self, weights) -> slice:
-        """Experts whose complete matrices this rank stores."""
-        group = weights[0].group
-        return self._owner_slices(len(weights), group.size(), self.owner_offset)[group.rank()]
+        core_end = base * group_size
+        per_rank = [list(range(rank * base, (rank + 1) * base)) for rank in range(group_size)]
+        for j in range(rem):
+            per_rank[(owner_offset + j) % group_size].append(core_end + j)
+        return per_rank
 
     @classmethod
     def _gather_initial_owned_matrices(
@@ -438,13 +524,13 @@ class WholeMatrixPlacement(GTPPlacement):
         """All-to-all row-sharded init weights into ``{expert_idx: matrix}`` for owned experts."""
         group = old_weights[0].group
         rows = old_weights[0]._unsharded_shape[0]
-        slices = cls._owner_slices(len(old_weights), group.size(), owner_offset)
-        owned = slices[group.rank()]
-        n_owned = owned.stop - owned.start
-        send_splits = [s.stop - s.start for s in slices]
+        per_rank = cls._owner_indices(len(old_weights), group.size(), owner_offset)
+        owned = per_rank[group.rank()]
+        n_owned = len(owned)
+        send_splits = [len(idxs) for idxs in per_rank]
         recv_splits = [n_owned] * group.size()
-        # Experts are owner-major, so chunk r of the stack is exactly what rank r owns.
-        send = torch.stack([cls._initial_value(weight) for weight in old_weights])
+        ordered = [idx for idxs in per_rank for idx in idxs]
+        send = torch.stack([cls._initial_value(old_weights[idx]) for idx in ordered])
         received = send.new_empty((n_owned * group.size(), *send.shape[1:]))
         torch.distributed.all_to_all_single(
             received,
@@ -461,7 +547,7 @@ class WholeMatrixPlacement(GTPPlacement):
         ]
         return {
             idx: matrix.contiguous()
-            for idx, matrix in zip(range(owned.start, owned.stop), complete)
+            for idx, matrix in zip(owned, complete)
         }
 
     @staticmethod

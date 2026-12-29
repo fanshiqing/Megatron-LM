@@ -52,7 +52,11 @@ from megatron.core.tensor_parallel.gtp_eager_wgrad import (
     bind_eager_wgrad_ring_slot,
     clear_eager_wgrad_rings,
 )
-from megatron.core.tensor_parallel.gtp_placements import GTPPlacement, RowShardPlacement
+from megatron.core.tensor_parallel.gtp_placements import (
+    GTPPlacement,
+    RowShardPlacement,
+    get_gtp_placement,
+)
 from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     is_gtp_symm_pool_registered,
     symmetric_wgrad_pool,
@@ -861,7 +865,17 @@ def _gtp_attach_attrs(
         # cuda_graph_modules at init time.
         gtp_shard.chain_id = GTPChain.UNGRAPHED.value
     gtp_shard.group = gtp_remat_group
-    gtp_shard.gtp_remat_size = gtp_remat_group.size()
+    # Dim-0 sharding factor of this parameter (1 for unsharded placements like
+    # whole_matrix, so downstream shape/SwiGLU-checkpoint helpers don't scale dim 0).
+    gtp_shard.gtp_remat_size = (
+        gtp_remat_group.size() if gtp_shard.gtp_placement.shards_param_dim0 else 1
+    )
+    # Only pool weights whose placement runs AG directly from parameter storage
+    # (e.g., whole_matrix packs owned weights into a staging buffer instead).
+    gtp_shard.needs_nccl_mem = (
+        is_gtp_symm_pool_registered(gtp_remat_group)
+        and gtp_shard.gtp_placement.uses_direct_symm_ag
+    )
     if replica_group is not None:
         gtp_shard.gtp_replica_group = replica_group
     global _GTP_PARAMS
@@ -917,7 +931,13 @@ def _gtp_reclass_native_fp8_shard(param):
 
 
 def attach_gtp_to_presharded_module(
-    module, gtp_remat_group, pad_length, is_grouped=False, replica_group=None
+    module,
+    gtp_remat_group,
+    pad_length,
+    is_grouped=False,
+    replica_group=None,
+    *,
+    storage_placement=None,
 ):
     """Turn each pre-sharded weight into a GTP param (FP8/BF16) and attach GTP wiring.
 
@@ -937,6 +957,12 @@ def attach_gtp_to_presharded_module(
         weight_names = (
             [f"weight{idx}" for idx in range(module.num_gemms)] if is_grouped else ["weight"]
         )
+    if storage_placement is None:
+        config = getattr(module, "config", None)
+        storage_placement = (
+            config.gtp_storage_placement if is_grouped and config is not None else "row_shard"
+        )
+    placement = get_gtp_placement(storage_placement)
     new_weights = []
     for idx, name in enumerate(weight_names):
         param = getattr(module, name, None)
@@ -958,6 +984,8 @@ def attach_gtp_to_presharded_module(
     if is_grouped and new_weights:
         new_weights[0].weight_list = new_weights
     _gtp_restore_replicated_bias(module, gtp_remat_group, pad_length, is_grouped=is_grouped)
+    if new_weights:
+        placement.initialize_module(module)
 
 
 def _gtp_restore_replicated_bias(module, gtp_remat_group, pad_length, is_grouped=False):
@@ -1428,9 +1456,7 @@ class GTPShardedParam(torch.nn.Parameter):
     @property
     def _unsharded_shape_padded(self):
         """Full unsharded shape *including* the pad rows on the last rank."""
-        out_shape = list(self.size())
-        out_shape[0] = out_shape[0] * self.group.size()
-        return tuple(out_shape)
+        return self.gtp_placement.unsharded_shape_padded(self)
 
     @property
     def _unsharded_shape(self):
@@ -2100,13 +2126,19 @@ class GTPShardedParam(torch.nn.Parameter):
         assert self.is_routed_expert and self.weight_list is not None
         return self.all_gather_and_prefetch(**kwargs)
 
+    def _uses_per_weight_symm_wgrad(self) -> bool:
+        """True when this weight's placement uses per-weight symmetric RS send buffers."""
+        return self.gtp_placement.uses_per_weight_symm_wgrad and is_gtp_symm_pool_registered(
+            self.group
+        )
+
     def use_zero_copy_wgrad(self, wgrad_dtype) -> bool:
         """True when the wgrad GEMM should write straight into this weight's symmetric
         RS send buffer (dtype permitting): direct writes keep the RS send out of the
         copy-into-registered-memory path. Deliberately symm-only so behavior off the
         --gtp*-remat-nccl-ub flags is unchanged; ring slots keep the copy fallback in
         _prepare_wgrad_reduce_scatter_inputs."""
-        return self.main_grad.dtype == wgrad_dtype and is_gtp_symm_pool_registered(self.group)
+        return self.main_grad.dtype == wgrad_dtype and self._uses_per_weight_symm_wgrad()
 
     def get_wgrad_tensor(self, *, persistent: bool = False):
         """Return writable logical-shape scratch; ``persistent`` keeps eager pointers fixed.
@@ -2135,7 +2167,7 @@ class GTPShardedParam(torch.nn.Parameter):
             return ring_slot.tensor[: self._unsharded_shape[0]]
 
         # TODO: Merge the ring wgrad slot and symmetric wgrad slot into a single slot.
-        if is_gtp_symm_pool_registered(self.group):
+        if self._uses_per_weight_symm_wgrad():
             # Lifecycle invariant: get_wgrad_tensor -> GEMM -> _prepare consumes the slot -> RS.
             if self._wgrad_symm_slot is not None:
                 raise RuntimeError(
@@ -2436,8 +2468,9 @@ class GTPShardedParam(torch.nn.Parameter):
             if slot is None:
 
                 # With symmetric memory registration, send the padded parent tensor of the
-                # logical view that get_wgrad_tensor handed the GEMM.
-                if is_gtp_symm_pool_registered(weight.group):
+                # logical view that get_wgrad_tensor handed the GEMM. Placements that pack
+                # into their own RS send buffer leave per-weight wgrads in the plain wgrad pool.
+                if weight._uses_per_weight_symm_wgrad():
                     symm_slot = weight._wgrad_symm_slot
                     weight._wgrad_symm_slot = None
                     if symm_slot is None:
@@ -3097,6 +3130,7 @@ def make_sharded_tensors_for_checkpoint_with_gtp_remat(
     inside :func:`make_tp_sharded_tensor_for_checkpoint`, always off their own stamped group.
     See :func:`gtp_replica_rank`.
     """
+    from megatron.core.tensor_parallel.gtp_api import is_gtp_empty_local_shard
     from megatron.core.transformer.utils import (  # noqa: E402
         make_sharded_object_for_checkpoint,
         make_sharded_tensors_for_checkpoint,
@@ -3136,6 +3170,8 @@ def make_sharded_tensors_for_checkpoint_with_gtp_remat(
 
     sharded_state_dict = {}
     for layer_name, tensor in state_dict.items():
+        if is_gtp_empty_local_shard(tensor):
+            continue
         layer_key = f"{prefix}{layer_name}"
         is_gtp_weight_remat = is_gtp_param(tensor)
 

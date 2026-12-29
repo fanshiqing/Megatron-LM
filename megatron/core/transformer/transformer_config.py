@@ -2247,11 +2247,6 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(prefix + "Transformer Engine grouped experts.")
         if self.add_bias_linear or self.moe_single_grouped_bias:
             raise ValueError(prefix + "bias-free expert matrices.")
-        if self.moe_single_grouped_weight and self.use_transformer_engine_op_fuser:
-            raise ValueError(
-                prefix
-                + "use_transformer_engine_op_fuser=False when moe_single_grouped_weight=True."
-            )
         if self.moe_virtual_expert_load_balance:
             raise ValueError(prefix + "no virtual experts.")
         if self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1:

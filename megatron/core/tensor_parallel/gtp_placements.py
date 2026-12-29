@@ -557,7 +557,7 @@ class WholeMatrixPlacement(GTPPlacement):
             symmetric_wgrad_pool,
         )
 
-        if not is_gtp_symm_pool_registered(group) or torch.cuda.is_current_stream_capturing():
+        if not is_gtp_symm_pool_registered(group):
             return torch.empty(shape, dtype=dtype, device=device)
         return symmetric_wgrad_pool.alloc(shape, dtype, device, group)
 

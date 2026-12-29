@@ -1557,11 +1557,14 @@ class GTPShardedParam(torch.nn.Parameter):
         # Their materialized views can be live simultaneously.
         scheduling_domain = (_stream_key(self.chain_id, self.group), self.chain_id)
 
+        shape_key = (
+            self._sharded_padded_shape if reduce_scatter else self._unsharded_shape_padded
+        )
         key: tuple
         if not isinstance(dtype, torch.dtype):
             key = (
                 scheduling_domain,
-                self._unsharded_shape_padded,
+                shape_key,
                 dtype,
                 fwd,
                 not fwd,
@@ -1571,7 +1574,7 @@ class GTPShardedParam(torch.nn.Parameter):
         else:
             key = (
                 scheduling_domain,
-                self._unsharded_shape_padded,
+                shape_key,
                 dtype,
                 self.expert_idx,
                 reduce_scatter,

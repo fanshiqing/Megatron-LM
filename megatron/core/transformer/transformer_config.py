@@ -1886,8 +1886,8 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(prefix + "no virtual experts.")
         if self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1:
             raise ValueError(prefix + "TP=ETP=1.")
-        if self.pipeline_model_parallel_size != 1 or self.context_parallel_size != 1:
-            raise ValueError(prefix + "PP=CP=1.")
+        if self.pipeline_model_parallel_size != 1:
+            raise ValueError(prefix + "PP=1.")
         if self.fp4 or self.first_last_layers_bf16 or self.use_kitchen:
             raise ValueError(prefix + "BF16 or native MXFP8 parameters.")
         if self.fp8:
@@ -1895,8 +1895,12 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(prefix + "native MXFP8 parameters when FP8 is enabled.")
         elif self.fp8_param or self.params_dtype != torch.bfloat16:
             raise ValueError(prefix + "BF16 parameters when FP8 is disabled.")
-        if self.cuda_graph_impl != "none" or self.enable_cuda_graph or self.external_cuda_graph:
-            raise ValueError(prefix + "eager execution.")
+        if (
+            self.cuda_graph_impl not in ("none", "full_iteration")
+            or self.enable_cuda_graph
+            or self.external_cuda_graph
+        ):
+            raise ValueError(prefix + "eager or full_iteration CUDA graph execution.")
         if self.cpu_offloading:
             raise ValueError(prefix + "no CPU offload.")
         if self.use_cpu_initialization or self.init_model_with_meta_device:
@@ -1904,13 +1908,10 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.num_moe_experts is None:
             return
-        if self.num_moe_experts % (
-            self.expert_model_parallel_size * self.expert_gtp_weight_remat_size
-        ):
+        if self.num_moe_experts % self.expert_model_parallel_size:
             raise ValueError(
                 prefix + f"num_moe_experts ({self.num_moe_experts}) divisible by "
-                f"expert_model_parallel_size ({self.expert_model_parallel_size}) * "
-                f"expert_gtp_weight_remat_size ({self.expert_gtp_weight_remat_size})."
+                f"expert_model_parallel_size ({self.expert_model_parallel_size})."
             )
 
         if not self.fp8:

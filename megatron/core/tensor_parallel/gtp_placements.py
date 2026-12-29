@@ -266,11 +266,15 @@ def grouped_gather_along_first_dim(
 # ---------------------------------------------------------------------------
 
 
+_WHOLE_MATRIX_INIT_COUNT: dict[int, int] = {}
+
+
 @dataclass(frozen=True)
 class WholeMatrixPlacement(GTPPlacement):
     """Assemble expert matrices from owners; reduce complete gradients onto those owners."""
 
     matrix_shape: tuple[int, int] | None = None
+    owner_offset: int = 0
     name: str = "whole_matrix"
     shards_param_dim0: bool = False
     uses_direct_symm_ag: bool = False
@@ -293,13 +297,22 @@ class WholeMatrixPlacement(GTPPlacement):
         from megatron.core.tensor_parallel.generalized_tensor_parallelism import _GTP_PARAMS
 
         old_weights = list(module.weight0.weight_list)
-        owned_values = self._gather_initial_owned_matrices(old_weights)
+        group = old_weights[0].group
+        group_key = id(group)
+        init_idx = _WHOLE_MATRIX_INIT_COUNT.get(group_key, 0)
+        _WHOLE_MATRIX_INIT_COUNT[group_key] = init_idx + 1
+        owner_offset = (
+            (init_idx // 2) % group.size() if len(old_weights) % group.size() else 0
+        )
+        owned_values = self._gather_initial_owned_matrices(old_weights, owner_offset=owner_offset)
 
         old_ids = {id(weight) for weight in old_weights}
         _GTP_PARAMS[:] = [param for param in _GTP_PARAMS if id(param) not in old_ids]
 
         new_weights = [
-            self._make_storage_parameter(old, owned_values.get(idx), expert_idx=idx)
+            self._make_storage_parameter(
+                old, owned_values.get(idx), expert_idx=idx, owner_offset=owner_offset
+            )
             for idx, old in enumerate(old_weights)
         ]
         for idx, param in enumerate(new_weights):
@@ -314,21 +327,36 @@ class WholeMatrixPlacement(GTPPlacement):
         one direction. Packing, collective and unpacking are ordered on the caller's GTP stream.
         """
         group = weights[0].group
-        sources = [
-            part
-            for weight in weights[self._owned(weights)]
-            for part in self._gather_components(weight, fwd=fwd)
-        ]
-        targets = [part for out in outputs for part in self._gather_components(out, fwd=fwd)]
-        slot_bytes = sum(t.numel() for t in sources)
+        slices = self._owner_slices(len(weights), group.size(), self.owner_offset)
+        owned = slices[group.rank()]
+        max_owned = max(s.stop - s.start for s in slices)
+        unit_sizes = [t.numel() for t in self._gather_components(outputs[0], fwd=fwd)]
+        unit_bytes = sum(unit_sizes)
+        slot_bytes = max_owned * unit_bytes
         # Match row_shard's ordinary AG outputs; registering the packed AG buffer slows it down.
         packed = torch.empty(
             (slot_bytes * group.size(),), dtype=torch.uint8, device=weights[0].device
         )
         slot = packed[group.rank() * slot_bytes : (group.rank() + 1) * slot_bytes]
-        torch.cat(sources, out=slot)
+        sources = [
+            part
+            for weight in weights[owned]
+            for part in self._gather_components(weight, fwd=fwd)
+        ]
+        if sources:
+            n_owned = owned.stop - owned.start
+            torch.cat(sources, out=slot[: n_owned * unit_bytes])
         torch.distributed.all_gather_into_tensor(packed, slot, group=group)
-        pieces = packed.split([t.numel() for t in targets])
+        targets = [part for out in outputs for part in self._gather_components(out, fwd=fwd)]
+        if len(weights) == group.size() * max_owned:
+            pieces = packed.split([t.numel() for t in targets])
+        else:
+            pieces = []
+            for rank, s in enumerate(slices):
+                n_r = s.stop - s.start
+                if n_r:
+                    rank_buf = packed[rank * slot_bytes : rank * slot_bytes + n_r * unit_bytes]
+                    pieces.extend(rank_buf.split(unit_sizes * n_r))
         torch._foreach_copy_(targets, pieces)
         return GTPCollectiveResult(outputs)
 
@@ -344,15 +372,27 @@ class WholeMatrixPlacement(GTPPlacement):
         """
         del alloc_scratch
         group = weights[0].group
-        owned = self._owned(weights)
+        slices = self._owner_slices(len(weights), group.size(), self.owner_offset)
+        owned = slices[group.rank()]
+        n_owned = owned.stop - owned.start
+        max_owned = max(s.stop - s.start for s in slices)
         if fp32_accumulation and any(
             out is not None and out.dtype != torch.float32 for out in outputs[owned]
         ):
             raise RuntimeError("[GTP] fp32-accumulating reduce-scatter needs an FP32 output buffer")
         device = grads[0].device
-        stacked = self._rs_buffer((len(grads), *grads[0].shape), grads[0].dtype, device, group)
-        torch.stack(grads, out=stacked)
-        shape = (owned.stop - owned.start, *stacked.shape[1:])
+        padded_len = group.size() * max_owned
+        stacked = self._rs_buffer((padded_len, *grads[0].shape), grads[0].dtype, device, group)
+        if len(grads) == padded_len:
+            torch.stack(grads, out=stacked)
+        else:
+            dst_views = [
+                stacked[rank * max_owned + j]
+                for rank, s in enumerate(slices)
+                for j in range(s.stop - s.start)
+            ]
+            torch._foreach_copy_(dst_views, grads)
+        shape = (max_owned, *stacked.shape[1:])
         if fp32_accumulation:
             from megatron.core.distributed.reduce_scatter_with_fp32_accumulation import (
                 reduce_scatter_with_fp32_accumulation,
@@ -369,34 +409,56 @@ class WholeMatrixPlacement(GTPPlacement):
             torch.empty(w.shape, dtype=reduced.dtype, device=stacked.device) if out is None else out
             for w, out in zip(weights, outputs)
         ]
-        torch._foreach_copy_(outputs[owned], list(reduced.unbind(0)))
+        if n_owned:
+            torch._foreach_copy_(outputs[owned], list(reduced[:n_owned].unbind(0)))
         self._release(stacked, reduced)
         return GTPCollectiveResult(outputs)
 
     @staticmethod
-    def _owned(weights) -> slice:
+    def _owner_slices(num_weights: int, group_size: int, owner_offset: int = 0) -> list[slice]:
+        """Contiguous owner-major slices per EGTP rank, rotating extras when uneven."""
+        base, rem = divmod(num_weights, group_size)
+        slices = []
+        start = 0
+        for rank in range(group_size):
+            count = base + (1 if ((rank - owner_offset) % group_size) < rem else 0)
+            slices.append(slice(start, start + count))
+            start += count
+        return slices
+
+    def _owned(self, weights) -> slice:
         """Experts whose complete matrices this rank stores."""
         group = weights[0].group
-        if len(weights) % group.size():
-            raise ValueError(
-                f"whole_matrix requires local experts ({len(weights)}) divisible by "
-                f"EGTP size ({group.size()})."
-            )
-        experts_per_rank = len(weights) // group.size()
-        return slice(group.rank() * experts_per_rank, (group.rank() + 1) * experts_per_rank)
+        return self._owner_slices(len(weights), group.size(), self.owner_offset)[group.rank()]
 
     @classmethod
-    def _gather_initial_owned_matrices(cls, old_weights) -> dict[int, torch.Tensor]:
+    def _gather_initial_owned_matrices(
+        cls, old_weights, *, owner_offset: int = 0
+    ) -> dict[int, torch.Tensor]:
         """All-to-all row-sharded init weights into ``{expert_idx: matrix}`` for owned experts."""
         group = old_weights[0].group
         rows = old_weights[0]._unsharded_shape[0]
+        slices = cls._owner_slices(len(old_weights), group.size(), owner_offset)
+        owned = slices[group.rank()]
+        n_owned = owned.stop - owned.start
+        send_splits = [s.stop - s.start for s in slices]
+        recv_splits = [n_owned] * group.size()
         # Experts are owner-major, so chunk r of the stack is exactly what rank r owns.
         send = torch.stack([cls._initial_value(weight) for weight in old_weights])
-        received = torch.empty_like(send)
-        torch.distributed.all_to_all_single(received, send, group=group)
+        received = send.new_empty((n_owned * group.size(), *send.shape[1:]))
+        torch.distributed.all_to_all_single(
+            received,
+            send,
+            output_split_sizes=recv_splits,
+            input_split_sizes=send_splits,
+            group=group,
+        )
+        if not n_owned:
+            return {}
         # received[source, j] holds the source rank's rows of owned expert j.
-        complete = received.unflatten(0, (group.size(), -1)).transpose(0, 1).flatten(1, 2)[:, :rows]
-        owned = cls._owned(old_weights)
+        complete = received.unflatten(0, (group.size(), n_owned)).transpose(0, 1).flatten(1, 2)[
+            :, :rows
+        ]
         return {
             idx: matrix.contiguous()
             for idx, matrix in zip(range(owned.start, owned.stop), complete)
@@ -415,7 +477,7 @@ class WholeMatrixPlacement(GTPPlacement):
         return value.to(device=weight.device)
 
     @staticmethod
-    def _make_storage_parameter(old, value, *, expert_idx: int):
+    def _make_storage_parameter(old, value, *, expert_idx: int, owner_offset: int = 0):
         """Construct one full or empty local shard parameter and attach GTP/TP metadata."""
         from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
             GTPShardedParam,
@@ -429,10 +491,11 @@ class WholeMatrixPlacement(GTPPlacement):
             tensor = old.new_empty(shape) if value is None else value
             param = GTPShardedParam(tensor, requires_grad=old.requires_grad)
         else:
-            from megatron.core.extensions.te_batched_linear import (
-                _clear_high_precision_init_val,
-                _get_high_precision_init_val,
-            )
+            def _get_high_precision_init_val(self):
+                return getattr(self, "_high_precision_init_val", None)
+
+            def _clear_high_precision_init_val(self):
+                self._high_precision_init_val = None
 
             # Consumer views need compact scales, while owners retain both GEMM orientations.
             quantizer = old._gtp_gather_quantizer.copy()
@@ -455,7 +518,9 @@ class WholeMatrixPlacement(GTPPlacement):
         copy_tensor_model_parallel_attributes(param, old)
         param.pad_length = 0
         param.gtp_placement = WholeMatrixPlacement(
-            has_local_shard=value is not None, matrix_shape=tuple(old._unsharded_shape)
+            has_local_shard=value is not None,
+            matrix_shape=tuple(old._unsharded_shape),
+            owner_offset=owner_offset,
         )
         _gtp_attach_attrs(
             param,
